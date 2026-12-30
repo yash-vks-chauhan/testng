@@ -199,10 +199,13 @@ public class TestRunner
       invokedAt = 0;
     }
 
-    PooledRow(TestResult result) {
+    PooledRow(ITestResult result) {
       parameters = result.getParameters();
       start = result.getStartMillis();
-      invokedAt = result.getInvocationTime();
+      invokedAt =
+          result instanceof IInvocationStatus
+              ? ((IInvocationStatus) result).getInvocationTime()
+              : 0;
     }
   }
 
@@ -1721,7 +1724,7 @@ public class TestRunner
   }
 
   /** Records which row entered the test method. A row in a setup method has not started. */
-  public void markInvocationStarted(ITestNGMethod method, @Nullable TestResult result) {
+  public void markInvocationStarted(ITestNGMethod method, @Nullable ITestResult result) {
     synchronized (resultLock) {
       // A pooled invocation that the time-out of its pool already reported does not run again for
       // the counts, even when its test method starts late: TestNG drops its result. See
