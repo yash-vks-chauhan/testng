@@ -203,36 +203,27 @@ To run all the test cases (build the code) run `./gradlew test`
 
 ## Running tests that belong to a specific module
 
-* First list the sub-modules that are available in the TestNG codebase by running `./gradlew projects`
-* Now you can run tests that belong to any specific module by running `./gradlew :<moduleNameGoesHere>:test`. For e.g., to run tests under the sub-module **testng-asserts** run the command : `./gradlew :testng-asserts:test`
+Run `./gradlew projects` to list the modules. To test one module, run `./gradlew :<module>:test`.
+For example, `./gradlew :testng-collections:test` runs the tests for `testng-collections`.
 
-The codebase makes use of [autostyle](https://github.com/autostyle/autostyle) to enforce code formatting and also fixing code formatting.
+## Checking code formatting
 
-To check if there are any code formatting/styling issues (it's best to run this before every pull request), run `./gradlew autostyleCheck`
+Run `./gradlew autostyleCheck` to check the formatting with
+[AutoStyle](https://github.com/autostyle/autostyle). To apply the fixes, run
+`./gradlew autostyleApply`, review the changes with `git diff` and stage the changes you want.
 
-To automatically fix any styling issues run `./gradlew autostyleApply`
+If you want Git to check the formatting before each commit, run
+`git rev-parse --git-path hooks/pre-commit` to find the hook. If you already have a hook,
+add the check to it. Otherwise, save this script at that path.
 
-**Tip:**
-
-In order to automatically have the formatting applied as and when you commit code, you can do the following:
-
-1. Create a new file under `.git/hooks/pre-commit`
-2. Now add the below contents to this file and save it.
-
-```
-# run the auto style applying on the code
-./gradlew autostyleApply
-
-# store the last exit code in a variable
-RESULT=$?
-
-# return the './gradlew autostyleApply' exit code
-exit $RESULT
+```sh
+#!/bin/sh
+exec ./gradlew autostyleCheck
 ```
 
-This will cause git to trigger the code styling automatically right before commiting your changes locally.
-
-After that you can quickly check if there were any formatting that was applied using `git status`
+On macOS and Linux, make the script executable with
+`chmod +x "$(git rev-parse --git-path hooks/pre-commit)"`.
+The check runs on your working tree, including changes you haven't staged.
 
 ## Automated refactoring with OpenRewrite
 
