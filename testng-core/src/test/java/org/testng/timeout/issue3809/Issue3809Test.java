@@ -19,13 +19,16 @@ import org.testng.annotations.AfterMethod;
 import org.testng.annotations.Test;
 import org.testng.internal.ExitCode;
 import org.testng.internal.RuntimeBehavior;
+import org.testng.internal.result.IInvocationStatus;
 import org.testng.internal.thread.ThreadTimeoutException;
 import org.testng.timeout.samples.issue3809.PooledDataHeldSample;
+import org.testng.timeout.samples.issue3809.PooledDataPercentageSample;
 import org.testng.timeout.samples.issue3809.PooledFailedThenHeldSample;
 import org.testng.timeout.samples.issue3809.PooledHeldNoTimeOutSample;
 import org.testng.timeout.samples.issue3809.PooledHeldSample;
 import org.testng.timeout.samples.issue3809.PooledHeldSetUpSample;
 import org.testng.timeout.samples.issue3809.PooledHugeTimeOutSample;
+import org.testng.timeout.samples.issue3809.PooledLazySample;
 import org.testng.timeout.samples.issue3809.PooledPercentageSample;
 import org.testng.timeout.samples.issue3809.PooledRetriedHeldSample;
 import org.testng.timeout.samples.issue3809.PooledShortSample;
@@ -208,7 +211,59 @@ public class Issue3809Test extends SimpleBaseTest {
     assertThat(tla.getFailedTests())
         .hasSize(2)
         .allSatisfy(
-            result -> assertThat(result.getThrowable()).isInstanceOf(ThreadTimeoutException.class));
+            result -> {
+              assertThat(result.getThrowable()).isInstanceOf(ThreadTimeoutException.class);
+              assertThat(((IInvocationStatus) result).getInvocationTime()).isPositive();
+              assertThat(result.getParameterIndex()).isEqualTo(1);
+              assertThat(result.getParameters()).containsExactly(true);
+            });
+  }
+
+  /** A stream can make a row depend on the test of the preceding row. */
+  @Test(description = "GITHUB-3900")
+  public void aTimedPoolReadsAStreamOneRowAtATime() {
+    TestListenerAdapter tla = new TestListenerAdapter();
+    TestNG testng = create(PooledLazySample.class);
+    testng.addListener((ITestNGListener) tla);
+    testng.run();
+
+    assertThat(tla.getFailedTests()).isEmpty();
+    assertThat(tla.getSkippedTests()).isEmpty();
+    assertThat(tla.getPassedTests())
+        .extracting(ITestResult::getParameterIndex)
+        .containsExactlyInAnyOrder(0, 0, 1, 1);
+    assertThat(testng.getStatus()).isZero();
+  }
+
+  /** A failure on each of two rows is within the percentage. Two on one row would exceed it. */
+  @Test(description = "GITHUB-3900")
+  public void thePoolReportsEachRowItStops() throws InterruptedException {
+    PooledHeldSample.arm();
+    TestListenerAdapter tla = new TestListenerAdapter();
+    TestNG testng = create(PooledDataPercentageSample.class);
+    testng.addListener((ITestNGListener) tla);
+
+    testng.run();
+    assertThat(PooledHeldSample.releaseAndAwait(10_000)).as("the held invocations ended").isTrue();
+
+    PooledDataPercentageSample sample =
+        (PooledDataPercentageSample) tla.getPassedTests().get(0).getInstance();
+    assertThat(sample.invocations.get()).isEqualTo(3);
+    assertThat(tla.getPassedTests()).extracting(ITestResult::getParameterIndex).containsExactly(0);
+    assertThat(tla.getFailedTests()).isEmpty();
+    assertThat(tla.getFailedButWithinSuccessPercentageTests())
+        .allSatisfy(
+            result -> {
+              assertThat(result.getThrowable()).isInstanceOf(ThreadTimeoutException.class);
+              assertThat(result.getParameters()).containsExactly(true);
+            })
+        .extracting(ITestResult::getParameterIndex)
+        .containsExactlyInAnyOrder(0, 2);
+    assertThat(tla.getSkippedTests())
+        .allSatisfy(result -> assertThat(result.getParameters()).containsExactly(false))
+        .extracting(ITestResult::getParameterIndex)
+        .containsExactlyInAnyOrder(2, 3, 3);
+    assertThat(testng.getStatus() & ExitCode.FAILED).isZero();
   }
 
   /** The failure of a stopped invocation counts against the successPercentage. */

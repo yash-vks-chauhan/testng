@@ -14,6 +14,7 @@ import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -24,6 +25,7 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.PriorityBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiConsumer;
 import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -69,6 +71,7 @@ import org.testng.internal.result.Attributes;
 import org.testng.internal.result.IInvocationStatus;
 import org.testng.internal.result.ITestResultNotifier;
 import org.testng.internal.thread.ThreadTimeoutException;
+import org.testng.log4testng.Logger;
 import org.testng.thread.IThreadWorkerFactory;
 import org.testng.thread.IWorker;
 import org.testng.util.Strings;
@@ -181,6 +184,28 @@ public class TestRunner
   // the invocation counts use, for each result whose method is such a copy. Guarded by resultLock.
   private final IdentityHashMap<ITestResult, ITestNGMethod> countedMethods =
       new IdentityHashMap<>();
+  // The result lock guards the unfinished rows of each clone, by provider index.
+  private final Map<ITestNGMethod, Map<Integer, PooledRow>> pooledRows = new IdentityHashMap<>();
+
+  private static final class PooledRow {
+    final Object[] parameters;
+    final long start;
+    final long invokedAt;
+    boolean counted;
+
+    PooledRow(Object[] parameters) {
+      this.parameters = parameters;
+      start = 0;
+      invokedAt = 0;
+    }
+
+    PooledRow(TestResult result) {
+      parameters = result.getParameters();
+      start = result.getStartMillis();
+      invokedAt = result.getInvocationTime();
+    }
+  }
+
   // The pooled invocations that the time-out of their pool already reported. TestNG drops a late
   // result of one of them. Guarded by resultLock. See GITHUB-3809.
   private final Set<ITestNGMethod> takenOverInvocations =
@@ -1692,6 +1717,11 @@ public class TestRunner
    * @param method the test method of the invocation.
    */
   public void markInvocationStarted(ITestNGMethod method) {
+    markInvocationStarted(method, null);
+  }
+
+  /** Records which row entered the test method. A row in a setup method has not started. */
+  public void markInvocationStarted(ITestNGMethod method, @Nullable TestResult result) {
     synchronized (resultLock) {
       // A pooled invocation that the time-out of its pool already reported does not run again for
       // the counts, even when its test method starts late: TestNG drops its result. See
@@ -1702,6 +1732,10 @@ public class TestRunner
       lastProgressNanos = System.nanoTime();
       // A new call of the invocation, such as the next row or a retry, has not counted a failure.
       pooledFailuresCounted.remove(method);
+      Map<Integer, PooledRow> rows = pooledRows.get(method);
+      if (rows != null && result != null) {
+        rows.replace(result.getParameterIndex(), new PooledRow(result));
+      }
       Integer n = inFlightInvocations.get(method);
       inFlightInvocations.put(method, n == null ? 1 : n + 1);
     }
@@ -1770,6 +1804,131 @@ public class TestRunner
   }
 
   /**
+   * Tracks the rows of a timed invocation until each has a result. An array already has all its
+   * rows. Read an iterator or stream only when the worker asks for another row. The thread that
+   * reports a time-out must never call the provider or its iterator.
+   *
+   * @param array whether the provider returned an array with no interceptor
+   * @return the rows for the worker, up to the time-out of the pool
+   */
+  public Iterator<Object @Nullable []> trackPooledRows(
+      ITestNGMethod method, Iterator<Object @Nullable []> source, boolean array) {
+    Map<Integer, PooledRow> rows = new LinkedHashMap<>();
+    List<Object @Nullable []> values = new ArrayList<>();
+    if (array) {
+      while (source.hasNext() && !Thread.currentThread().isInterrupted()) {
+        Object @Nullable [] value = source.next();
+        if (value != null) {
+          rows.put(values.size(), new PooledRow(value));
+        }
+        values.add(value);
+      }
+    }
+    synchronized (resultLock) {
+      if (resultsFrozen || takenOverInvocations.contains(method)) {
+        return Collections.emptyIterator();
+      }
+      if (!rows.isEmpty()) {
+        pooledRows.put(method, rows);
+      }
+    }
+    Iterator<Object @Nullable []> input = array ? values.iterator() : source;
+    Iterator<Object @Nullable []> tracked =
+        new Iterator<>() {
+          private int index;
+
+          @Override
+          public boolean hasNext() {
+            synchronized (resultLock) {
+              if (resultsFrozen || takenOverInvocations.contains(method)) {
+                return false;
+              }
+            }
+            return input.hasNext();
+          }
+
+          @Override
+          public Object @Nullable [] next() {
+            Object @Nullable [] value = input.next();
+            if (!array && value != null) {
+              synchronized (resultLock) {
+                if (!resultsFrozen && !takenOverInvocations.contains(method)) {
+                  rows.put(index, new PooledRow(value));
+                  pooledRows.put(method, rows);
+                }
+              }
+            }
+            index++;
+            return value;
+          }
+        };
+    if (array) {
+      method.setMoreInvocationChecker(input::hasNext);
+    }
+    return tracked;
+  }
+
+  /**
+   * Reports the rows that the pool stopped. The second argument of {@code onAdmit} tells whether
+   * the failure of that row already counted.
+   *
+   * @return the replacements, or {@code null} if the invocation has no rows to track
+   */
+  public @Nullable List<ITestResult> takeOverPooledRows(
+      ITestNGMethod method,
+      BiConsumer<ITestResult, Boolean> onAdmit,
+      List<ITestListener> listeners,
+      List<ITestListener> extraListeners) {
+    Map<Integer, PooledRow> pending;
+    synchronized (resultLock) {
+      pending = pooledRows.remove(method);
+      if (pending == null) {
+        return null;
+      }
+      // No worker can add a row or report a late result after we take over the invocation.
+      if (resultsFrozen || !takenOverInvocations.add(method)) {
+        return List.of();
+      }
+    }
+
+    // A result can ask the test instance for its name. Do that outside the lock.
+    long now = System.currentTimeMillis();
+    List<ITestResult> replacements = new ArrayList<>();
+    pending.forEach(
+        (index, row) -> {
+          TestResult result =
+              TestResult.newTestResultFrom(
+                  TestResult.newTestResult(method, row.parameters, index),
+                  this,
+                  row.start == 0 ? now : row.start);
+          result.setEndMillis(now);
+          result.setInvokedAt(row.invokedAt);
+          result.setStatus(row.start == 0 ? ITestResult.SKIP : ITestResult.FAILURE);
+          replacements.add(result);
+        });
+    synchronized (resultLock) {
+      if (resultsFrozen) {
+        return List.of();
+      }
+      for (ITestResult result : replacements) {
+        onAdmit.accept(result, pending.get(result.getParameterIndex()).counted);
+        admitFinishedResult(method, result);
+        method.incrementCurrentInvocationCount();
+      }
+    }
+    for (ITestResult result : replacements) {
+      try {
+        notifyReplacement(result, listeners, extraListeners);
+      } catch (RuntimeException | Error e) {
+        // A listener that throws for one row must not hide the others.
+        Logger.getLogger(TestRunner.class)
+            .error("A listener failed on the result of " + method.getQualifiedName() + "()", e);
+      }
+    }
+    return replacements;
+  }
+
+  /**
    * Reports {@code replacement} for a pooled invocation that the time-out of its pool stopped, and
    * drops any later result of that invocation. The listeners run after this method releases the
    * lock, as in {@link #notifyTestListenersIfNotFrozen}. See GITHUB-3809.
@@ -1803,6 +1962,13 @@ public class TestRunner
       // result of its own would. So a later time-out of the <test> does not report it again.
       method.incrementCurrentInvocationCount();
     }
+    notifyReplacement(replacement, listeners, extraListeners);
+    return true;
+  }
+
+  /** Notifies listeners of a result that the pool admitted when its wait ended. */
+  private void notifyReplacement(
+      ITestResult replacement, List<ITestListener> listeners, List<ITestListener> extraListeners) {
     // A listener that throws must not keep the replacement out of the results, nor hide the
     // failure from the exit code.
     try {
@@ -1814,7 +1980,6 @@ public class TestRunner
         classifyAdmittedResult(replacement);
       }
     }
-    return true;
   }
 
   /**
@@ -1830,8 +1995,21 @@ public class TestRunner
 
   /** Records that the method of {@code tr} has a result. The caller holds {@code resultLock}. */
   private void recordResultOf(ITestResult tr) {
+    ITestNGMethod method = countedMethodOf(tr);
     if (!tr.wasRetried()) {
-      methodsWithResult.add(countedMethodOf(tr));
+      methodsWithResult.add(method);
+    }
+    Map<Integer, PooledRow> rows = pooledRows.get(method);
+    if (rows != null) {
+      if (tr.wasRetried()) {
+        // The next attempt has not entered the test method yet.
+        rows.replace(tr.getParameterIndex(), new PooledRow(tr.getParameters()));
+      } else {
+        rows.remove(tr.getParameterIndex());
+        if (rows.isEmpty()) {
+          pooledRows.remove(method);
+        }
+      }
     }
   }
 
@@ -2002,12 +2180,24 @@ public class TestRunner
    * @return {@code false} when the invocation was taken over, and nothing counted.
    */
   public boolean countPooledFailure(ITestNGMethod method, Runnable count) {
+    return countPooledFailure(method, -1, count);
+  }
+
+  /** Records a failure for one row, so that its replacement cannot count the failure twice. */
+  public boolean countPooledFailure(ITestNGMethod method, int index, Runnable count) {
     synchronized (resultLock) {
       if (takenOverInvocations.contains(method)) {
         return false;
       }
       count.run();
       pooledFailuresCounted.add(method);
+      Map<Integer, PooledRow> rows = pooledRows.get(method);
+      if (rows != null) {
+        PooledRow row = rows.get(index);
+        if (row != null) {
+          row.counted = true;
+        }
+      }
       return true;
     }
   }

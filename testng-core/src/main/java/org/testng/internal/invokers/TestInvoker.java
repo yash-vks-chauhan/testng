@@ -694,6 +694,58 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
     return wave > Long.MAX_VALUE / n ? Long.MAX_VALUE : n * wave;
   }
 
+  private static Throwable stoppedCause(
+      ITestNGMethod invocation,
+      boolean started,
+      long timeOut,
+      long poolTimeOut,
+      @Nullable InterruptedException interruption) {
+    return interruption != null
+        ? interruption
+        : started
+            ? new ThreadTimeoutException(invocation, timeOut)
+            : new ThreadTimeoutException(
+                "Method "
+                    + invocation.getQualifiedName()
+                    + "() did not start before the time-out "
+                    + poolTimeOut
+                    + " of its thread pool ran out");
+  }
+
+  private boolean reportStoppedRows(
+      ITestNGMethod invocation,
+      long poolTimeOut,
+      @Nullable InterruptedException interruption,
+      List<ITestResult> results) {
+    if (!(m_testContext instanceof TestRunner) || !invocation.isDataDriven()) {
+      return false;
+    }
+    long timeOut = MethodHelper.calculateTimeOut(invocation);
+    TestRunner runner = (TestRunner) m_testContext;
+    List<ITestResult> rows =
+        runner.takeOverPooledRows(
+            invocation,
+            (result, counted) -> {
+              boolean started = result.getStatus() == ITestResult.FAILURE;
+              Throwable cause =
+                  stoppedCause(invocation, started, timeOut, poolTimeOut, interruption);
+              result.setThrowable(cause);
+              if (started && interruption == null) {
+                countStoppedInvocation(cause, invocation, result, counted);
+              } else {
+                result.setStatus(ITestResult.SKIP);
+              }
+            },
+            ListenerOrderDeterminer.reversedOrder(
+                m_notifier.getTestListeners(), m_configuration.getListenerComparator()),
+            Collections.singletonList(m_notifier.getExitCodeListener()));
+    if (rows == null) {
+      return false;
+    }
+    results.addAll(rows);
+    return true;
+  }
+
   /**
    * Reports a pooled invocation that the end of the wait for its pool stopped: a failure with a
    * {@code ThreadTimeoutException} when it started, a skip when it did not. When an interrupt ended
@@ -716,17 +768,7 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
     long timeOut = MethodHelper.calculateTimeOut(invocation);
     // An interrupt of the wait is not a time-out: the invocation is skipped, with the interrupt as
     // its cause.
-    Throwable cause =
-        interruption != null
-            ? interruption
-            : started
-                ? new ThreadTimeoutException(invocation, timeOut)
-                : new ThreadTimeoutException(
-                    "Method "
-                        + invocation.getQualifiedName()
-                        + "() did not start before the time-out "
-                        + poolTimeOut
-                        + " of its thread pool ran out");
+    Throwable cause = stoppedCause(invocation, started, timeOut, poolTimeOut, interruption);
     TestResult tr =
         TestResult.newEndTimeAwareTestResult(
             invocation, m_testContext, cause, System.currentTimeMillis());
@@ -736,7 +778,10 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
     Runnable countFailure =
         () -> {
           if (tr.getStatus() == ITestResult.FAILURE) {
-            countStoppedInvocation(cause, invocation, tr);
+            boolean counted =
+                m_testContext instanceof TestRunner
+                    && ((TestRunner) m_testContext).hasCountedPooledFailure(invocation);
+            countStoppedInvocation(cause, invocation, tr, counted);
           }
         };
     // A started invocation keeps the date of its call, as a result of its own would.
@@ -845,6 +890,9 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
           // A listener that throws gets the same handling as on a pool thread: TestNG logs the
           // exception, and reports the other invocations and runs the after-groups methods.
           try {
+            if (reportStoppedRows(invocation, poolTimeOut, interruption, result)) {
+              continue;
+            }
             ITestResult unfinished =
                 reportUnfinishedPooledInvocation(
                     invocation, started.get(i).get(), poolTimeOut, interruption);
@@ -1141,9 +1189,9 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
     return m_testContext instanceof TestRunner && ((TestRunner) m_testContext).resultsFrozen();
   }
 
-  private void markInvocationStarted(ITestNGMethod method) {
+  private void markInvocationStarted(ITestNGMethod method, TestResult result) {
     if (m_testContext instanceof TestRunner) {
-      ((TestRunner) m_testContext).markInvocationStarted(method);
+      ((TestRunner) m_testContext).markInvocationStarted(method, result);
     }
   }
 
@@ -1261,6 +1309,7 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
       ((TestRunner) m_testContext)
           .countPooledFailure(
               testMethod,
+              testResult.getParameterIndex(),
               () -> countPooledFailure(throwable, testMethod, testResult, pooled, true));
       return;
     }
@@ -1294,15 +1343,12 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
    * current count. It runs under the lock of TestRunner. See GITHUB-3809.
    */
   private void countStoppedInvocation(
-      Throwable throwable, ITestNGMethod invocation, ITestResult replacement) {
+      Throwable throwable, ITestNGMethod invocation, ITestResult replacement, boolean counted) {
     PooledFailures pooled = m_pooledFailures.get(invocation);
     if (pooled == null) {
       handleFailure(throwable, invocation, replacement, new FailureContext());
       return;
     }
-    boolean counted =
-        m_testContext instanceof TestRunner
-            && ((TestRunner) m_testContext).hasCountedPooledFailure(invocation);
     countPooledFailure(throwable, invocation, replacement, pooled, !counted);
   }
 
@@ -1459,7 +1505,7 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
               : m_configuration.getHookable();
 
       boolean willfullyIgnored = false;
-      markInvocationStarted(arguments.getTestMethod());
+      markInvocationStarted(arguments.getTestMethod(), testResult);
       if (MethodHelper.calculateTimeOut(arguments.getTestMethod()) <= 0) {
         if (hookableInstance != null) {
           willfullyIgnored =
@@ -1817,9 +1863,24 @@ class TestInvoker extends BaseInvoker implements ITestInvoker {
       }
 
       ParameterHolder parameterHolder = Objects.requireNonNull(bag.parameterHolder);
-      KeptRows allParameterValues = new KeptRows(parameterHolder.parameters);
-
       try {
+        Iterator<Object @Nullable []> parameters = parameterHolder.parameters;
+        ITestNGMethod method = arguments.getTestMethod();
+        if (parameterHolder.origin == ParameterHolder.ParameterOrigin.ORIGIN_DATA_PROVIDER
+            && TestNgMethodUtils.isPooledInvocationClone(method)
+            && MethodHelper.calculateTimeOut(method) > 0
+            && context instanceof TestRunner) {
+          Method provider =
+              parameterHolder.dataProviderHolder == null
+                  ? null
+                  : parameterHolder.dataProviderHolder.getMethod();
+          boolean array =
+              provider != null
+                  && provider.getReturnType().isArray()
+                  && holder.getInterceptors().isEmpty();
+          parameters = ((TestRunner) context).trackPooledRows(method, parameters, array);
+        }
+        KeptRows allParameterValues = new KeptRows(parameters);
         if (parameterHolder.origin == ParameterHolder.ParameterOrigin.ORIGIN_DATA_PROVIDER
             && !allParameterValues.hasNext()) {
           // Only record it. This invocation has no row, but a later one can still get rows. The
