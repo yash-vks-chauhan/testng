@@ -1911,7 +1911,8 @@ public class TestRunner
         return List.of();
       }
       for (ITestResult result : replacements) {
-        onAdmit.accept(result, pending.get(result.getParameterIndex()).counted);
+        PooledRow row = Objects.requireNonNull(pending.get(result.getParameterIndex()));
+        onAdmit.accept(result, row.counted);
         admitFinishedResult(method, result);
         method.incrementCurrentInvocationCount();
       }

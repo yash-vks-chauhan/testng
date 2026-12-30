@@ -246,10 +246,10 @@ public class Issue3809Test extends SimpleBaseTest {
     testng.run();
     assertThat(PooledHeldSample.releaseAndAwait(10_000)).as("the held invocations ended").isTrue();
 
+    assertThat(tla.getPassedTests()).extracting(ITestResult::getParameterIndex).containsExactly(0);
     PooledDataPercentageSample sample =
         (PooledDataPercentageSample) tla.getPassedTests().get(0).getInstance();
     assertThat(sample.invocations.get()).isEqualTo(3);
-    assertThat(tla.getPassedTests()).extracting(ITestResult::getParameterIndex).containsExactly(0);
     assertThat(tla.getFailedTests()).isEmpty();
     assertThat(tla.getFailedButWithinSuccessPercentageTests())
         .allSatisfy(
@@ -260,7 +260,11 @@ public class Issue3809Test extends SimpleBaseTest {
         .extracting(ITestResult::getParameterIndex)
         .containsExactlyInAnyOrder(0, 2);
     assertThat(tla.getSkippedTests())
-        .allSatisfy(result -> assertThat(result.getParameters()).containsExactly(false))
+        .allSatisfy(
+            result -> {
+              assertThat(result.getParameters()).containsExactly(false);
+              assertThat(result.getThrowable()).isInstanceOf(ThreadTimeoutException.class);
+            })
         .extracting(ITestResult::getParameterIndex)
         .containsExactlyInAnyOrder(2, 3, 3);
     assertThat(testng.getStatus() & ExitCode.FAILED).isZero();
